@@ -37,6 +37,10 @@
     #define USE_RNG_FOR_TIMING_RESISTANCE
 #endif
 
+#ifndef WOLFSSL_HAVE_ECC_KEY_GET_PRIV
+    #define wc_ecc_key_get_priv(key) (&((key)->k))
+#endif
+
 typedef struct private_wolfssl_ec_diffie_hellman_t private_wolfssl_ec_diffie_hellman_t;
 
 /**
@@ -96,6 +100,41 @@ static bool ecp2chunk(int keysize, ecc_point *point, chunk_t *chunk,
 	return wolfssl_mp_cat(keysize, point->x, y, chunk);
 }
 
+METHOD(key_exchange_t, set_public_key, bool,
+	private_wolfssl_ec_diffie_hellman_t *this, chunk_t value)
+{
+	chunk_t uncomp;
+
+	if (!key_exchange_verify_pubkey(this->group, value))
+	{
+		return FALSE;
+	}
+
+	/* prepend 0x04 to indicate uncompressed point format */
+	uncomp = chunk_cata("cc", chunk_from_chars(0x04), value);
+	if (wc_ecc_import_x963_ex(uncomp.ptr, uncomp.len, &this->pubkey,
+							  this->curve_id) != 0)
+	{
+		DBG1(DBG_LIB, "ECDH public value is malformed");
+		return FALSE;
+	}
+
+	if (wc_ecc_check_key(&this->pubkey) != 0)
+	{
+		DBG1(DBG_LIB, "ECDH public value is invalid");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+METHOD(key_exchange_t, get_public_key, bool,
+	private_wolfssl_ec_diffie_hellman_t *this,chunk_t *value)
+{
+	return ecp2chunk(this->keysize, &this->key.pubkey, value, FALSE);
+}
+
+#ifdef TESTABLE_KE
+
 /**
  * Perform the elliptic curve scalar multiplication.
  */
@@ -132,41 +171,8 @@ static bool wolfssl_ecc_multiply(const ecc_set_type *ecc_set, mp_int *scalar,
 	return ret == 0;
 }
 
-METHOD(key_exchange_t, set_public_key, bool,
-	private_wolfssl_ec_diffie_hellman_t *this, chunk_t value)
-{
-	chunk_t uncomp;
-
-	if (!key_exchange_verify_pubkey(this->group, value))
-	{
-		return FALSE;
-	}
-
-	/* prepend 0x04 to indicate uncompressed point format */
-	uncomp = chunk_cata("cc", chunk_from_chars(0x04), value);
-	if (wc_ecc_import_x963_ex(uncomp.ptr, uncomp.len, &this->pubkey,
-							  this->curve_id) != 0)
-	{
-		DBG1(DBG_LIB, "ECDH public value is malformed");
-		return FALSE;
-	}
-
-	if (wc_ecc_check_key(&this->pubkey) != 0)
-	{
-		DBG1(DBG_LIB, "ECDH public value is invalid");
-		return FALSE;
-	}
-	return TRUE;
-}
-
-METHOD(key_exchange_t, get_public_key, bool,
-	private_wolfssl_ec_diffie_hellman_t *this,chunk_t *value)
-{
-	return ecp2chunk(this->keysize, &this->key.pubkey, value, FALSE);
-}
-
-METHOD(key_exchange_t, set_private_key, bool,
-	private_wolfssl_ec_diffie_hellman_t *this, chunk_t value)
+METHOD(key_exchange_t, set_seed, bool,
+	private_wolfssl_ec_diffie_hellman_t *this, chunk_t value, drbg_t *drbg)
 {
 	bool success = FALSE;
 	ecc_point *base;
@@ -177,7 +183,8 @@ METHOD(key_exchange_t, set_private_key, bool,
 		return FALSE;
 	}
 
-	ret = mp_read_unsigned_bin(&this->key.k, value.ptr, value.len);
+	ret = mp_read_unsigned_bin(wc_ecc_key_get_priv(&this->key), value.ptr,
+							   value.len);
 	/* get base point */
 	if (ret == 0)
 	{
@@ -194,7 +201,8 @@ METHOD(key_exchange_t, set_private_key, bool,
 	if (ret == 0)
 	{
 		/* calculate public key */
-		success = wolfssl_ecc_multiply(this->key.dp, &this->key.k, base,
+		success = wolfssl_ecc_multiply(this->key.dp,
+									   wc_ecc_key_get_priv(&this->key), base,
 									   &this->key.pubkey);
 	}
 
@@ -203,12 +211,15 @@ METHOD(key_exchange_t, set_private_key, bool,
 	return success;
 }
 
+#endif /* TESTABLE_KE */
+
 /**
  * Derive the shared secret
  */
 static bool compute_shared_key(private_wolfssl_ec_diffie_hellman_t *this)
 {
 	word32 len;
+	int ret;
 #ifdef USE_RNG_FOR_TIMING_RESISTANCE
 	WC_RNG rng;
 
@@ -227,8 +238,11 @@ static bool compute_shared_key(private_wolfssl_ec_diffie_hellman_t *this)
 	this->shared_secret = chunk_alloc(this->keysize);
 	len = this->shared_secret.len;
 
-	if (wc_ecc_shared_secret(&this->key, &this->pubkey, this->shared_secret.ptr,
-							 &len) != 0)
+	PRIVATE_KEY_UNLOCK();
+	ret = wc_ecc_shared_secret(&this->key, &this->pubkey,
+							   this->shared_secret.ptr, &len);
+	PRIVATE_KEY_LOCK();
+	if (ret != 0)
 	{
 		DBG1(DBG_LIB, "ECDH shared secret computation failed");
 		chunk_clear(&this->shared_secret);
@@ -285,13 +299,16 @@ wolfssl_ec_diffie_hellman_t *wolfssl_ec_diffie_hellman_create(key_exchange_metho
 				.get_shared_secret = _get_shared_secret,
 				.set_public_key = _set_public_key,
 				.get_public_key = _get_public_key,
-				.set_private_key = _set_private_key,
 				.get_method = _get_method,
 				.destroy = _destroy,
 			},
 		},
 		.group = group,
 	);
+
+#ifdef TESTABLE_KE
+	this->public.ke.set_seed = _set_seed;
+#endif
 
 	if (wc_ecc_init(&this->key) != 0 || wc_ecc_init(&this->pubkey) != 0)
 	{

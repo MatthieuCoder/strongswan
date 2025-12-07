@@ -136,6 +136,65 @@ static void delete_interface(NMStrongswanPluginPrivate *priv)
 }
 
 /**
+ * Create an XFRM or TUN interface
+ */
+static void create_interface(NMStrongswanPluginPrivate *priv,
+							 const char *interface_name)
+{
+	if (priv->xfrmi_manager)
+	{
+		char name[IFNAMSIZ];
+		int mtu;
+
+		/* allocate a random interface ID */
+		priv->xfrmi_id = random();
+
+		if (interface_name)
+		{	/* use the preferred interface name if one is provided */
+			snprintf(name, sizeof(name), "%s", interface_name);
+		}
+		else
+		{
+			/* use the interface ID to get a unique name, fine if it's cut off */
+			snprintf(name, sizeof(name), "nm-xfrm-%" PRIu32, priv->xfrmi_id);
+		}
+
+		mtu = lib->settings->get_int(lib->settings, "charon-nm.mtu",
+									 XFRMI_DEFAULT_MTU);
+
+		if (priv->xfrmi_manager->create(priv->xfrmi_manager, name,
+										priv->xfrmi_id, NULL, mtu))
+		{
+			priv->xfrmi = strdup(name);
+		}
+		else
+		{
+			priv->xfrmi_id = 0;
+		}
+	}
+	if (!priv->xfrmi)
+	{	/* use a TUN device as fallback */
+		priv->tun = tun_device_create(NULL);
+	}
+
+	if (priv->xfrmi)
+	{
+		DBG1(DBG_CFG, "created XFRM interface %s for NetworkManager connection "
+			 "%s", priv->xfrmi, priv->name);
+	}
+	else if (priv->tun)
+	{
+		DBG1(DBG_CFG, "created TUN device %s for NetworkManager connection "
+			 "%s", priv->tun->get_name(priv->tun), priv->name);
+	}
+	else
+	{
+		DBG1(DBG_CFG, "failed to create XFRM or dummy TUN device, might affect "
+			 "DNS server installation negatively");
+	}
+}
+
+/**
  * Signal IP config to NM, set connection as established
  */
 static void signal_ip_config(NMVpnServicePlugin *plugin,
@@ -155,39 +214,16 @@ static void signal_ip_config(NMVpnServicePlugin *plugin,
 
 	handler = priv->handler;
 
+	/* we can reconnect automatically if interfaces change */
+	g_variant_builder_add (&builder, "{sv}", NM_VPN_PLUGIN_CAN_PERSIST,
+						   g_variant_new_boolean (TRUE));
+
 	/* NM apparently requires to know the gateway (it uses it to install a
 	 * direct route via physical interface if conflicting routes are passed) */
 	other = ike_sa->get_other_host(ike_sa);
 	g_variant_builder_add (&builder, "{sv}", NM_VPN_PLUGIN_CONFIG_EXT_GATEWAY,
 						   host_to_variant(other));
 
-	/* systemd-resolved requires a device to properly install DNS servers, but
-	 * Netkey does not require one.  Passing the physical interface is not ideal,
-	 * as NM fiddles around with it and systemd-resolved likes a separate
-	 * device. So we pass either an XFRM interface or a dummy TUN device along
-	 * for NM etc. to play with...
-	 */
-	delete_interface(priv);
-	if (priv->xfrmi_manager && priv->xfrmi_id)
-	{
-		char name[IFNAMSIZ];
-		int mtu;
-
-		/* use the interface ID to get a unique name, fine if it's cut off */
-		snprintf(name, sizeof(name), "nm-xfrm-%" PRIu32, priv->xfrmi_id);
-		mtu = lib->settings->get_int(lib->settings, "charon-nm.mtu",
-									 XFRMI_DEFAULT_MTU);
-
-		if (priv->xfrmi_manager->create(priv->xfrmi_manager, name,
-										priv->xfrmi_id, NULL, mtu))
-		{
-			priv->xfrmi = strdup(name);
-		}
-	}
-	if (!priv->xfrmi)
-	{
-		priv->tun = tun_device_create(NULL);
-	}
 	if (priv->xfrmi)
 	{
 		g_variant_builder_add (&builder, "{sv}", NM_VPN_PLUGIN_CONFIG_TUNDEV,
@@ -197,11 +233,6 @@ static void signal_ip_config(NMVpnServicePlugin *plugin,
 	{
 		g_variant_builder_add (&builder, "{sv}", NM_VPN_PLUGIN_CONFIG_TUNDEV,
 							   g_variant_new_string (priv->tun->get_name(priv->tun)));
-	}
-	else
-	{
-		DBG1(DBG_CFG, "failed to create XFRM or dummy TUN device, might affect "
-			 "DNS server installation negatively");
 	}
 
 	/* pass the first virtual IPs we got or use the physical IP */
@@ -648,6 +679,51 @@ static bool add_auth_cfg_pw(NMStrongswanPluginPrivate *priv,
 }
 
 /**
+ * Add traffic selectors to the given config, optionally parse them from a
+ * semicolon-separated list.
+ */
+static bool add_traffic_selectors(child_cfg_t *child_cfg, bool local,
+								  const char *list, GError **err)
+{
+	enumerator_t *enumerator;
+	traffic_selector_t *ts;
+	char *token;
+
+	if (list && strlen(list))
+	{
+		enumerator = enumerator_create_token(list, ";", "");
+		while (enumerator->enumerate(enumerator, &token))
+		{
+			ts = traffic_selector_create_from_cidr(token, 0, 0, 65535);
+			if (!ts)
+			{
+				g_set_error(err, NM_VPN_PLUGIN_ERROR,
+							NM_VPN_PLUGIN_ERROR_LAUNCH_FAILED,
+							"Invalid %s traffic selector '%s'.",
+							local ? "local" : "remote", token);
+				enumerator->destroy(enumerator);
+				return FALSE;
+			}
+			child_cfg->add_traffic_selector(child_cfg, local, ts);
+		}
+		enumerator->destroy(enumerator);
+	}
+	else if (local)
+	{
+		ts = traffic_selector_create_dynamic(0, 0, 65535);
+		child_cfg->add_traffic_selector(child_cfg, TRUE, ts);
+	}
+	else
+	{
+		ts = traffic_selector_create_from_cidr("0.0.0.0/0", 0, 0, 65535);
+		child_cfg->add_traffic_selector(child_cfg, FALSE, ts);
+		ts = traffic_selector_create_from_cidr("::/0", 0, 0, 65535);
+		child_cfg->add_traffic_selector(child_cfg, FALSE, ts);
+	}
+	return TRUE;
+}
+
+/**
  * Connect function called from NM via DBUS
  */
 static gboolean connect_(NMVpnServicePlugin *plugin, NMConnection *connection,
@@ -665,7 +741,6 @@ static gboolean connect_(NMVpnServicePlugin *plugin, NMConnection *connection,
 	ike_cfg_t *ike_cfg;
 	peer_cfg_t *peer_cfg;
 	child_cfg_t *child_cfg;
-	traffic_selector_t *ts;
 	ike_sa_t *ike_sa;
 	auth_cfg_t *auth;
 	certificate_t *cert = NULL;
@@ -706,20 +781,15 @@ static gboolean connect_(NMVpnServicePlugin *plugin, NMConnection *connection,
 												NM_TYPE_SETTING_CONNECTION));
 	vpn = NM_SETTING_VPN(nm_connection_get_setting(connection,
 												NM_TYPE_SETTING_VPN));
-	if (priv->xfrmi_manager)
-	{
-		/* allocate a random interface ID */
-		priv->xfrmi_id = random();
-	}
-	if (priv->name)
-	{
-		free(priv->name);
-	}
+	free(priv->name);
 	priv->name = strdup(nm_setting_connection_get_id(conn));
 	DBG1(DBG_CFG, "received initiate for NetworkManager connection %s",
 		 priv->name);
+	DBG3(DBG_CFG, "%s",
+		 nm_setting_to_string(NM_SETTING(conn)));
 	DBG4(DBG_CFG, "%s",
 		 nm_setting_to_string(NM_SETTING(vpn)));
+
 	ike.remote = (char*)nm_setting_vpn_get_data_item(vpn, "address");
 	if (!ike.remote || !*ike.remote)
 	{
@@ -879,6 +949,23 @@ static gboolean connect_(NMVpnServicePlugin *plugin, NMConnection *connection,
 	auth->add(auth, AUTH_RULE_IDENTITY_LOOSE, loose_gateway_id);
 	peer_cfg->add_auth_cfg(peer_cfg, auth, FALSE);
 
+	/* systemd-resolved requires a device to properly install DNS servers, but
+	 * Netkey does not require one.  Passing the physical interface is not ideal,
+	 * as NM fiddles around with it and systemd-resolved likes a separate
+	 * device. So we pass either an XFRM interface or a dummy TUN device along
+	 * for NM etc. to play with...
+	 */
+	delete_interface(priv);
+	create_interface(priv, nm_setting_connection_get_interface_name(conn));
+	if (priv->xfrmi_id)
+	{	/* set the same mark as for IKE packets on the ESP packets so no routing
+		 * loop is created if the TS covers the VPN server's IP */
+		mark_from_string(lib->settings->get_str(lib->settings,
+							"charon-nm.plugins.socket-default.fwmark", NULL),
+						 MARK_OP_NONE, &child.set_mark_out);
+		child.if_id_in = child.if_id_out = priv->xfrmi_id;
+	}
+
 	child_cfg = child_cfg_create(priv->name, &child);
 	str = nm_setting_vpn_get_data_item(vpn, "esp");
 	if (proposal && str && strlen(str))
@@ -906,36 +993,22 @@ static gboolean connect_(NMVpnServicePlugin *plugin, NMConnection *connection,
 		child_cfg->add_proposal(child_cfg, proposal_create_default_aead(PROTO_ESP));
 		child_cfg->add_proposal(child_cfg, proposal_create_default(PROTO_ESP));
 	}
-	ts = traffic_selector_create_dynamic(0, 0, 65535);
-	child_cfg->add_traffic_selector(child_cfg, TRUE, ts);
+
+	str = nm_setting_vpn_get_data_item(vpn, "local-ts");
+	if (!add_traffic_selectors(child_cfg, TRUE, str, err))
+	{
+		child_cfg->destroy(child_cfg);
+		peer_cfg->destroy(peer_cfg);
+		return FALSE;
+	}
 	str = nm_setting_vpn_get_data_item(vpn, "remote-ts");
-	if (str && strlen(str))
+	if (!add_traffic_selectors(child_cfg, FALSE, str, err))
 	{
-		enumerator = enumerator_create_token(str, ";", "");
-		while (enumerator->enumerate(enumerator, &str))
-		{
-			ts = traffic_selector_create_from_cidr((char*)str, 0, 0, 65535);
-			if (!ts)
-			{
-				g_set_error(err, NM_VPN_PLUGIN_ERROR,
-							NM_VPN_PLUGIN_ERROR_LAUNCH_FAILED,
-							"Invalid remote traffic selector.");
-				enumerator->destroy(enumerator);
-				child_cfg->destroy(child_cfg);
-				peer_cfg->destroy(peer_cfg);
-				return FALSE;
-			}
-			child_cfg->add_traffic_selector(child_cfg, FALSE, ts);
-		}
-		enumerator->destroy(enumerator);
+		child_cfg->destroy(child_cfg);
+		peer_cfg->destroy(peer_cfg);
+		return FALSE;
 	}
-	else
-	{
-		ts = traffic_selector_create_from_cidr("0.0.0.0/0", 0, 0, 65535);
-		child_cfg->add_traffic_selector(child_cfg, FALSE, ts);
-		ts = traffic_selector_create_from_cidr("::/0", 0, 0, 65535);
-		child_cfg->add_traffic_selector(child_cfg, FALSE, ts);
-	}
+
 	peer_cfg->add_child_cfg(peer_cfg, child_cfg);
 
 	/**
@@ -1125,6 +1198,7 @@ static void nm_strongswan_plugin_dispose(GObject *obj)
 	plugin = NM_STRONGSWAN_PLUGIN(obj);
 	priv = NM_STRONGSWAN_PLUGIN_GET_PRIVATE(plugin);
 	delete_interface(priv);
+	free(priv->name);
 	G_OBJECT_CLASS (nm_strongswan_plugin_parent_class)->dispose (obj);
 }
 

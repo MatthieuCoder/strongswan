@@ -12,7 +12,7 @@ export PATH=${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH
 export ANDROID_NDK_HOME=${ANDROID_NDK_ROOT}
 
 # automatically determine the ABIs supported by the NDK
-: ${ABIS=$(jq -r 'keys | join(" ")' ${ANDROID_NDK_ROOT}/meta/abis.json)}
+: ${ABIS=$(jq -r 'map_values(select(.default == true)) | keys | join(" ")' ${ANDROID_NDK_ROOT}/meta/abis.json)}
 
 # this should match APP_PLATFORM
 : ${MIN_SDK=21}
@@ -35,12 +35,16 @@ x86)
 x86_64)
 	OPTIONS="android-x86_64"
 	;;
+*)
+	echo "!! Skipping unknown ABI '${ABI}'"
+	continue
+	;;
 esac
 
 OPTIONS="${OPTIONS} \
   no-shared no-ct no-cast no-comp no-dgram no-dsa no-gost no-idea \
   no-rmd160 no-seed no-sm2 no-sm3 no-sm4 no-sock no-srp no-srtp \
-  no-asm no-err no-engine no-dso no-hw no-stdio no-ui-console \
+  no-err no-engine no-dso no-hw no-stdio no-ui-console \
   -fPIC -DOPENSSL_PIC \
   -ffast-math -O3 -funroll-loops -Wno-macro-redefined \
   -D__ANDROID_API__=${MIN_SDK} \

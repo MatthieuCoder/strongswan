@@ -1,12 +1,16 @@
-# 2.4.1 #
+# 2.6.2 #
 
-- Changed order of DH groups to avoid issue with Zyxel Firewalls
+- Fix edge-to-edge layout issues with settings and app selection
 
-# 2.4.0 #
+# 2.6.1 #
 
-- Switched from BoringSSL to OpenSSL
-- Added support for the following algorithms: Curve448 ECDH, AES-CCM, Camellia (CBC/CTR/XCBC), SHA-3 (HMAC/PKCS#1)
-- Fixed an issue that caused file descriptor leaks when fetching OCSP/CRLs
-- Improved translation for simplified Chinese
-- Correctly included Ukrainian translation
-- Increased minimum SDK version to 21 (Android 5.0)
+- Update OpenSSL to support ML-KEM (requires explicit configuration in proposals)
+- Fix vulnerability in eap-mschapv2 plugin
+- Fix filename when exporting the log
+
+# 2.6.0 #
+
+- Allow preselecting a user certificate via alias in managed profiles
+- Allow selecting a user certificate for managed profiles
+- Fix reading split-tunneling settings in managed profiles
+- Adapt to edge-to-edge display

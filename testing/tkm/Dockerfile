@@ -8,7 +8,7 @@
 #
 # In the container, this may be used to configure strongSwan with TKM support:
 #
-#   /strongswan/configure --disable-defaults --enable-silent-rules --enable-ikev2 --enable-kernel-netlink --enable-openssl --enable-pem --enable-socket-default --enable-swanctl --enable-tkm
+#   /strongswan/configure --disable-defaults --enable-silent-rules --enable-ikev2 --enable-kernel-netlink --enable-pem --enable-pkcs1 --enable-random --enable-sha1 --enable-socket-default --enable-swanctl --enable-tkm
 #
 # The following script can be used to generate private key, CA cert and example
 # config for TKM:
@@ -23,12 +23,12 @@
 #
 #   make -j check TESTS_RUNNERS=tkm TESTS_TKM=1
 
-FROM debian:bullseye
+FROM debian:trixie
 
 ARG packages="autoconf automake bison build-essential ca-certificates ccache \
-flex gettext git gperf libssl-dev libtool pkg-config \
-gnat gprbuild libahven9-dev libxmlada-schema10-dev libgmpada10-dev \
-libalog6-dev"
+flex git gperf libssl-dev libtool pkg-config \
+gnat gprbuild libahven-dev libxmlada-schema-dev libgmpada-dev \
+libalog-dev"
 
 RUN apt-get update && \
   DEBIAN_FRONTEND=noninteractive apt-get install -qq -y \
@@ -48,8 +48,8 @@ RUN cd /tmp/recipes \
   && make -f 010_tkm.mk \
   && rm -rf /tmp/recipes
 
-ENV ADA_PROJECT_PATH /usr/local/ada/lib/gnat
-ENV PATH /usr/lib/ccache:$PATH
+ENV ADA_PROJECT_PATH=/usr/local/ada/lib/gnat
+ENV PATH=/usr/lib/ccache:$PATH
 
 COPY tkm/generate-config.sh /usr/local/share/tkm/
 COPY tests/tkm/host2host-initiator/hosts/moon/etc/tkm/tkm.conf /usr/local/share/tkm/
